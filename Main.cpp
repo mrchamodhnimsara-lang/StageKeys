@@ -22,7 +22,7 @@ class Main : public Component, private AudioIODeviceCallback, private MidiInputC
 public:
     Main() {
         addDefaultFormatsToManager (formats);
-        for (auto* c : std::initializer_list<Component*> { &setup, &panic, &save, &channel, &mic, &master, &micLabel, &masterLabel }) addAndMakeVisible (c);
+        for (auto* c : std::initializer_list<Component*> { &setup, &panic, &save, &newProject, &openProject, &saveAs, &channel, &mic, &master, &micLabel, &masterLabel }) addAndMakeVisible (c);
         channel.addItem ("All channels", 17);
         for (int c = 1; c <= 16; ++c) channel.addItem ("Channel " + String (c), c);
         channel.setSelectedId (1);
@@ -44,11 +44,19 @@ public:
         setup.onClick = [this] { showSetup(); };
         panic.onClick = [this] { panicFlag = true; };
         save.onClick = [this] { saveAll(); };
+        newProject.onClick = [this] { choose (0); };
+        openProject.onClick = [this] { choose (1); };
+        saveAs.onClick = [this] { choose (2); };
         for (int i = 0; i < numTones; ++i) {
             auto& t = tones[i];
             t.select.setButtonText (String::charToString ((juce_wchar) ('A' + i / 8)) + String (i % 8 + 1));
             t.select.onClick = [this, i] { active = i; };
             t.name.setText ("Tone " + String (i + 1), dontSendNotification); t.name.setEditable (true); t.name.setJustificationType (Justification::centred);
+            t.name.setTooltip ("Click to rename");
+            t.name.setFont (Font (FontOptions (16.0f, Font::bold)));
+            t.name.setColour (Label::backgroundColourId, Colour (0xaa000000));
+            t.name.setColour (Label::outlineColourId, Colour (0x8800d1c1));
+            t.name.onTextChange = [this, i] { auto& n = tones[i].name; if (n.getText().trim().isEmpty()) n.setText ("Tone " + String (i + 1), dontSendNotification); dirty = true; };
             t.learn.onClick = [this, i] { learning = i; };
             initSlider (t.level, 0.8); t.level.setSliderStyle (Slider::LinearVertical); t.level.setTextBoxStyle (Slider::TextBoxBelow, false, 50, 18);
             t.level.onValueChange = [&t] { t.gain = (float) t.level.getValue(); };
@@ -70,7 +78,9 @@ public:
         std::unique_ptr<XmlElement> dev;
         if (xml != nullptr) if (auto* d = xml->getChildByName ("DEVICESETUP")) dev = std::make_unique<XmlElement> (*d);
         devices.initialise (2, 2, dev.get(), true);
-        if (xml != nullptr) loadAll (*xml);
+        current = File (xml != nullptr ? xml->getStringAttribute ("lastProject") : String());
+        if (current.existsAsFile()) { if (auto project = parseXML (current)) loadAll (*project); }
+        else { current = folder().getChildFile ("My Project.skproj"); if (xml != nullptr) loadAll (*xml); }
         devices.addAudioCallback (this); devices.addMidiInputDeviceCallback ({}, this);
         setSize (1100, 680); refresh(); startTimerHz (15);
     }
@@ -80,8 +90,10 @@ public:
         for (auto& t : tones) for (auto& s : t.slot) { s.window.reset(); s.plugin.reset(); }
     }
     void paint (Graphics& g) override {
-        g.fillAll (Colour (0xff10131a));
-        g.setColour (Colour (0xff1a1f29));
+        g.drawImageAt (back, 0, 0);
+        g.setColour (Colour (0xff00d1c1)); g.setFont (13.0f);
+        g.drawText ("Created by Chamod Nimsara", getLocalBounds().reduced (14, 6).removeFromBottom (18), Justification::centredRight);
+        g.setColour (Colour (0xcc141926));
         for (int i = bank * 8; i < bank * 8 + 8; ++i) g.fillRoundedRectangle (card[i % 8].toFloat(), 10.0f);
         if (mixer) {
             g.setColour (Colours::lightgrey); g.setFont (11.0f);
@@ -92,14 +104,17 @@ public:
         }
     }
     void resized() override {
+        drawBackground();
         auto r = getLocalBounds().reduced (10);
+        r.removeFromBottom (18);
         auto top = r.removeFromTop (38);
-        setup.setBounds (top.removeFromLeft (150).reduced (3)); save.setBounds (top.removeFromLeft (70).reduced (3));
+        setup.setBounds (top.removeFromLeft (150).reduced (3));
         panic.setBounds (top.removeFromLeft (80).reduced (3)); channel.setBounds (top.removeFromLeft (130).reduced (3));
         micLabel.setBounds (top.removeFromLeft (70)); mic.setBounds (top.removeFromLeft (180));
         masterLabel.setBounds (top.removeFromLeft (60)); master.setBounds (top);
         auto bar = r.removeFromTop (44).reduced (0, 4);
         view.setBounds (bar.removeFromRight (140).reduced (3, 0));
+        for (auto* b : { &saveAs, &save, &openProject, &newProject }) b->setBounds (bar.removeFromRight (90).reduced (3, 0));
         for (auto& b : banks) b.setBounds (bar.removeFromLeft (100).reduced (3, 0));
         for (int c = 0; c < 8; ++c)
             card[c] = mixer ? Rectangle<int> (r.getX() + c * r.getWidth() / 8, r.getY(), r.getWidth() / 8, r.getHeight()).reduced (4)
@@ -123,6 +138,65 @@ public:
         }
     }
 private:
+    void drawBackground() {
+        const int w = jmax (1, getWidth()), h = jmax (1, getHeight());
+        back = Image (Image::ARGB, w, h, true);
+        Graphics g (back);
+        g.setGradientFill (ColourGradient (Colour (0xff2b1055), 0.0f, 0.0f, Colour (0xff06232e), (float) w, (float) h, false));
+        g.fillAll();
+        for (int k = 0; k < 4; ++k) {
+            Path wave; const float base = h * (0.25f + 0.18f * k);
+            wave.startNewSubPath (0.0f, base);
+            for (int x = 0; x <= w; x += 8) wave.lineTo ((float) x, base + std::sin (x * 0.012f + k * 1.7f) * (24.0f + 8.0f * k));
+            g.setColour (Colour::fromHSV (0.48f + 0.11f * k, 0.8f, 1.0f, 0.28f));
+            g.strokePath (wave, PathStrokeType (2.5f));
+        }
+        for (int x = 0, i = 0; x < w; x += 28, ++i) {
+            const int bar = 20 + (i * 37 % 90);
+            g.setColour (Colour (0x3300d1c1)); g.fillRoundedRectangle ((float) x, (float) (h - 70 - bar), 20.0f, (float) bar, 5.0f);
+            g.setColour (Colour (0x40ffffff)); g.fillRect (x, h - 64, 26, 64);
+        }
+        g.setColour (Colour (0xaa000000));
+        for (int x = 20, i = 0; x < w; x += 28, ++i) if (i % 7 != 2 && i % 7 != 6) g.fillRect (x, h - 64, 16, 38);
+    }
+    static File folder() {
+        auto dir = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("StageKeys");
+        dir.createDirectory(); return dir;
+    }
+    void choose (int mode) {
+        const bool open = mode == 1;
+        chooser = std::make_unique<FileChooser> (mode == 0 ? "New project name" : open ? "Open project" : "Save project as",
+                                                 mode == 0 ? folder().getChildFile ("New Project.skproj") : current, "*.skproj");
+        const int flags = FileBrowserComponent::canSelectFiles | (open ? FileBrowserComponent::openMode
+                              : FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting);
+        chooser->launchAsync (flags, [this, mode] (const FileChooser& fc) {
+            auto f = fc.getResult();
+            if (f == File()) return;
+            if (mode != 1) f = f.withFileExtension ("skproj");
+            if (mode == 2) { current = f; saveAll(); return; }
+            std::unique_ptr<XmlElement> project;
+            if (mode == 1) { project = parseXML (f); if (project == nullptr || ! project->hasTagName ("STAGEKEYS")) return; }
+            saveAll();
+            clearTones();
+            current = f;
+            if (project != nullptr) loadAll (*project);
+            saveAll(); refresh();
+        });
+    }
+    void clearTones() {
+        panicFlag = true; learning = -1; active = 0; bank = 0;
+        for (int i = 0; i < numTones; ++i) {
+            auto& t = tones[i];
+            for (int n = 0; n < 3; ++n) {
+                auto& slot = t.slot[n]; slot.window.reset(); slot.saved.reset();
+                std::unique_ptr<AudioPluginInstance> old; { const ScopedLock l (lock); old.swap (slot.plugin); }
+                slot.button.setButtonText (String ("+ ") + slotNames[n]);
+            }
+            t.name.setText ("Tone " + String (i + 1), dontSendNotification);
+            t.level.setValue (0.8, sendNotificationSync); t.key = -1;
+            for (int k = 0; k < 6; ++k) t.knob[k].setValue (k == 4 ? 350.0 : 0.0, sendNotificationSync);
+        }
+    }
     void refresh() {
         for (int i = 0; i < numTones; ++i) {
             auto& t = tones[i]; const bool here = i / 8 == bank;
@@ -202,8 +276,7 @@ private:
     void saveAll() {
         XmlElement x ("STAGEKEYS");
         x.setAttribute ("channel", channel.getSelectedId()); x.setAttribute ("mic", mic.getValue()); x.setAttribute ("master", master.getValue());
-        if (auto d = devices.createStateXml()) x.addChildElement (d.release());
-        for (int i = 0; i < numTones; ++i) {
+                for (int i = 0; i < numTones; ++i) {
             auto& t = tones[i]; auto* e = x.createNewChildElement ("TONE");
             e->setAttribute ("index", i); e->setAttribute ("name", t.name.getText()); e->setAttribute ("level", t.level.getValue()); e->setAttribute ("key", t.key.load());
             for (int k = 0; k < 6; ++k) e->setAttribute ("k" + String (k), t.knob[k].getValue());
@@ -217,7 +290,11 @@ private:
                 } else if (s.saved) e->addChildElement (new XmlElement (*s.saved));
             }
         }
-        x.writeTo (file());
+        if (! x.writeTo (current)) AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Save failed", current.getFullPathName());
+        XmlElement app ("SETTINGS");
+        app.setAttribute ("lastProject", current.getFullPathName());
+        if (auto d = devices.createStateXml()) app.addChildElement (d.release());
+        app.writeTo (file());
     }
     void loadAll (const XmlElement& x) {
         channel.setSelectedId (x.getIntAttribute ("channel", 1));
@@ -242,6 +319,7 @@ private:
     }
     void timerCallback() override {
         const int now = active;
+        if (auto* w = getTopLevelComponent()) w->setName ("StageKeys - " + current.getFileNameWithoutExtension());
         if (now != shown) { shown = now; if (bank != now / 8) { bank = now / 8; refresh(); } }
         for (int b = 0; b < 4; ++b) banks[b].setColour (TextButton::buttonColourId, b == bank ? Colour (0xff00796f) : Colour (0xff252b36));
         for (int i = 0; i < numTones; ++i) {
@@ -312,7 +390,7 @@ private:
     }
 
     AudioDeviceManager devices; AudioPluginFormatManager formats; MidiMessageCollector collector; CriticalSection lock;
-    Tone tones[numTones]; TextButton view { "MIXER" }, banks[4]; Rectangle<int> card[8]; bool mixer = false; int bank = 0, shown = 0; double sr = 44100.0; AudioBuffer<float> work, mix;
+    Tone tones[numTones]; Image back; TooltipWindow tips { this }; File current; std::unique_ptr<FileChooser> chooser; TextButton newProject { "New" }, openProject { "Open" }, saveAs { "Save As" }, view { "MIXER" }, banks[4]; Rectangle<int> card[8]; bool mixer = false; int bank = 0, shown = 0; double sr = 44100.0; AudioBuffer<float> work, mix;
     TextButton setup { "Audio / MIDI Setup" }, save { "Save" }, panic { "PANIC" };
     ComboBox channel; Slider mic, master; Label micLabel { {}, "Mic / Line" }, masterLabel { {}, "Master" };
     std::atomic<int> active { 0 }, learning { -1 }, playChannel { 1 };
