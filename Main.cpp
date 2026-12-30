@@ -18,7 +18,7 @@ static const char* slotNames[] = { "Instrument", "EQ", "Effect" };
 class Main : public Component, private AudioIODeviceCallback, private MidiInputCallback, private Timer {
 public:
     Main() {
-        formats.addDefaultFormats();
+        addDefaultFormatsToManager (formats);
         for (auto* c : std::initializer_list<Component*> { &setup, &panic, &save, &channel, &mic, &master, &micLabel, &masterLabel }) addAndMakeVisible (c);
         channel.addItem ("All channels", 17);
         for (int c = 1; c <= 16; ++c) channel.addItem ("Channel " + String (c), c);
